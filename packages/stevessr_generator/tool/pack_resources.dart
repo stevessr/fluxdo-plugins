@@ -98,7 +98,10 @@ Future<void> main(List<String> args) async {
     final stream = OutputFileStream(stagedFile.path);
     try {
       final encoder = ZipEncoder()
-        ..startEncode(stream, modified: DateTime(1980));
+        ..startEncode(
+          stream,
+          modified: DateTime.utc(1980),
+        );
       void add(String name, Uint8List data) {
         if (stream.length + data.length > _maxBytes) {
           throw const FormatException('资源包超过大小上限');
@@ -120,6 +123,10 @@ Future<void> main(List<String> args) async {
     } finally {
       await stream.close();
     }
+    // archive 会写入本地时区的 DOS 时间与 UT 扩展时间；统一改写为固定值，
+    // 使不同时区的构建产出逐字节一致。
+    final normalized = _normalizeTimestamps(await stagedFile.readAsBytes());
+    await stagedFile.writeAsBytes(normalized, flush: true);
     if (await stagedFile.length() > _maxBytes) {
       throw const FormatException('资源包超过大小上限');
     }
@@ -171,4 +178,69 @@ void _usage() {
     '用法：dart run tool/pack_resources.dart [资源插件目录] [输出文件] [素材目录]',
   );
   exitCode = 64;
+}
+
+const _dosTime = 0;
+const _dosDate = 0x21; // 1980-01-01
+const _modifiedSeconds = 315532800; // 1980-01-01T00:00:00Z
+
+int _u16(Uint8List data, int offset) => data[offset] | data[offset + 1] << 8;
+
+int _u32(Uint8List data, int offset) =>
+    data[offset] |
+    data[offset + 1] << 8 |
+    data[offset + 2] << 16 |
+    data[offset + 3] << 24;
+
+void _w16(Uint8List data, int offset, int value) {
+  data[offset] = value & 0xff;
+  data[offset + 1] = value >> 8 & 0xff;
+}
+
+void _w32(Uint8List data, int offset, int value) {
+  data[offset] = value & 0xff;
+  data[offset + 1] = value >> 8 & 0xff;
+  data[offset + 2] = value >> 16 & 0xff;
+  data[offset + 3] = value >> 24 & 0xff;
+}
+
+/// 把 ZIP 的 DOS 时间、UT 扩展时间和条目修改时间改写为固定值。
+Uint8List _normalizeTimestamps(Uint8List source) {
+  final data = Uint8List.fromList(source);
+  var eocd = data.length - 22;
+  while (eocd >= 0 && _u32(data, eocd) != 0x06054b50) {
+    eocd -= 1;
+  }
+  if (eocd < 0) throw const FormatException('ZIP 结束记录无效');
+  final count = _u16(data, eocd + 10);
+  var position = _u32(data, eocd + 16);
+  for (var i = 0; i < count; i += 1) {
+    if (_u32(data, position) != 0x02014b50) {
+      throw const FormatException('ZIP 中央目录无效');
+    }
+    final nameLength = _u16(data, position + 28);
+    final extraLength = _u16(data, position + 30);
+    final commentLength = _u16(data, position + 32);
+    final localOffset = _u32(data, position + 42);
+    if (_u32(data, localOffset) != 0x04034b50) {
+      throw const FormatException('ZIP 条目头无效');
+    }
+    _w16(data, localOffset + 10, _dosTime);
+    _w16(data, localOffset + 12, _dosDate);
+    _w16(data, position + 12, _dosTime);
+    _w16(data, position + 14, _dosDate);
+    // UT 扩展字段：0x5455，flags=0x01 时后跟 4 字节 Unix 时间。
+    var extra = position + 46 + nameLength;
+    final extraEnd = extra + extraLength;
+    while (extra + 4 <= extraEnd) {
+      final id = _u16(data, extra);
+      final size = _u16(data, extra + 2);
+      if (id == 0x5455 && size >= 5 && data[extra + 4] & 1 != 0) {
+        _w32(data, extra + 5, _modifiedSeconds);
+      }
+      extra += 4 + size;
+    }
+    position += 46 + nameLength + extraLength + commentLength;
+  }
+  return data;
 }

@@ -9,7 +9,7 @@
   "description": "包含 StevesSR 原创角色、LLM 角色、Blue Archive、魔女审判与东方Project的基准图和表情差分。安装后由生成器内置服务按角色与表情组合生成贴图，仅作为资源分发，不包含界面或脚本。",
   "repository": "https://github.com/stevessr/fluxdo-plugins",
   "packageUrl": "https://github.com/stevessr/fluxdo-plugins/releases/download/stevessr-generator-v0.1.0/stevessr-resources.fluxplugin",
-  "sha256": "c5412c71f44f413d6640bb7638400e59e78ba5f05c3852c90d454f0a21a2198f",
+  "sha256": "3c5b035511c3d8bda271a84029883715bb758c0d8323927eb37678ef32611be1",
   "icon": "image",
   "categories": [
     "表情包"

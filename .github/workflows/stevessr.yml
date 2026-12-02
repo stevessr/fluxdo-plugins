@@ -176,7 +176,7 @@ jobs:
             - ${{ env.STEVESSR_APK }}：Fluxdo 的 Android ARM64 插件 APK，安装后没有桌面启动器入口。
             - ${{ env.STEVESSR_RESOURCES }}：内置服务读取的贴图资源插件（存储 ZIP，不压缩）。
 
-            附件摘要见 SHA256SUMS.txt；资源插件市场条目按本 Release 的附件收录。
+            资源插件市场条目按本 Release 的附件摘要收录，客户端安装时会再次核验。
           prerelease: false
           make_latest: false
           overwrite_files: true
