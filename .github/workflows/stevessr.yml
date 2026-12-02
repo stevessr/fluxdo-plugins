@@ -1,0 +1,205 @@
+name: 构建并发布 StevesSR 表情包生成器
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'packages/stevessr_generator/**'
+      - '.github/workflows/stevessr.yml'
+      - '.fvmrc'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stevessr-generator-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  STEVESSR_APK: stevessr-generator-android-arm64-v8a.apk
+  STEVESSR_RESOURCES: stevessr-resources.fluxplugin
+  STEVESSR_TAG: stevessr-generator-v0.1.0
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Read Flutter version from .fvmrc
+        id: sdk
+        shell: bash
+        run: |
+          version="$(jq -er '.flutter | strings | select(length > 0)' .fvmrc)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.sdk.outputs.version }}
+          channel: stable
+          cache: true
+
+      - name: Verify generator package
+        shell: bash
+        working-directory: packages/stevessr_generator
+        run: |
+          set -euo pipefail
+          flutter pub get
+          dart analyze lib tool
+
+      - name: Get example dependencies
+        shell: bash
+        working-directory: packages/stevessr_generator/example
+        run: flutter pub get
+
+      - name: Analyze generator entry point
+        shell: bash
+        working-directory: packages/stevessr_generator/example
+        run: flutter analyze --no-fatal-infos lib/main.dart
+
+      - name: Run all test files
+        shell: bash
+        working-directory: packages/stevessr_generator/example
+        run: |
+          set -euo pipefail
+          for test_file in test/*_test.dart; do
+            flutter test --no-pub "$test_file"
+          done
+
+      - name: Build arm64 release APK
+        shell: bash
+        working-directory: packages/stevessr_generator/example
+        run: flutter build apk --release --target-platform android-arm64 --build-number "$GITHUB_RUN_NUMBER"
+
+      - name: Verify plugin APK has no launcher entry
+        shell: bash
+        working-directory: packages/stevessr_generator/example
+        run: |
+          set -euo pipefail
+          android_home="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$android_home"
+          aapt="$(find "$android_home/build-tools" -mindepth 2 -maxdepth 2 -type f -name aapt | sort -V | tail -n 1)"
+          test -n "$aapt"
+          "$aapt" dump xmltree build/app/outputs/flutter-apk/app-release.apk AndroidManifest.xml > /tmp/stevessr-manifest.txt
+          grep -Fq 'com.github.lingyan000.fluxdo.action.PLUGIN' /tmp/stevessr-manifest.txt
+          grep -Fq 'com.github.lingyan000.fluxdo.plugin.API_VERSION' /tmp/stevessr-manifest.txt
+          if grep -Fq 'android.intent.category.LAUNCHER' /tmp/stevessr-manifest.txt; then
+            echo '插件 APK 不应带桌面启动器图标'
+            exit 1
+          fi
+
+      - name: Verify APK contains arm64 libraries only
+        shell: bash
+        working-directory: packages/stevessr_generator/example
+        run: |
+          set -euo pipefail
+          unzip -Z1 build/app/outputs/flutter-apk/app-release.apk | awk -F/ '
+            $1 == "lib" && $2 != "" {
+              if ($2 == "arm64-v8a") {
+                found_arm64 = 1
+              } else {
+                print "Unexpected native ABI entry: " $0
+                failed = 1
+              }
+            }
+            END {
+              if (!found_arm64) {
+                print "APK contains no arm64-v8a native libraries"
+                failed = 1
+              }
+              exit failed
+            }
+          '
+
+      - name: Verify APK signature
+        shell: bash
+        working-directory: packages/stevessr_generator/example
+        run: |
+          set -euo pipefail
+          android_home="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$android_home"
+          apksigner="$(find "$android_home/build-tools" -mindepth 2 -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
+          test -n "$apksigner"
+          "$apksigner" verify build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Build and validate resource plugin
+        shell: bash
+        working-directory: packages/stevessr_generator
+        run: |
+          set -euo pipefail
+          dart run tool/pack_resources.dart
+          unzip -tq "build/$STEVESSR_RESOURCES"
+
+      - name: Verify resource digest matches market entry
+        shell: bash
+        working-directory: packages/stevessr_generator
+        run: |
+          set -euo pipefail
+          actual="$(sha256sum "build/$STEVESSR_RESOURCES" | cut -d ' ' -f 1)"
+          expected="$(jq -er '.sha256' ../../entries/com.github.stevessr.stickers.resources.json)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "资源包摘要与市场条目不一致：$actual != $expected"
+            exit 1
+          fi
+          echo "资源包摘要 $actual"
+
+      - name: Stage release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cp "packages/stevessr_generator/example/build/app/outputs/flutter-apk/app-release.apk" "artifacts/$STEVESSR_APK"
+          cp "packages/stevessr_generator/build/$STEVESSR_RESOURCES" "artifacts/$STEVESSR_RESOURCES"
+          (cd artifacts && sha256sum "$STEVESSR_APK" "$STEVESSR_RESOURCES" > SHA256SUMS.txt)
+          cat artifacts/SHA256SUMS.txt
+
+      - name: Publish dedicated release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.STEVESSR_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: StevesSR 表情包生成器
+          body: |
+            StevesSR 表情包生成器 v0.1.0 发布。
+
+            - ${{ env.STEVESSR_APK }}：Fluxdo 的 Android ARM64 插件 APK，安装后没有桌面启动器入口。
+            - ${{ env.STEVESSR_RESOURCES }}：内置服务读取的贴图资源插件（存储 ZIP，不压缩）。
+
+            附件摘要见 SHA256SUMS.txt；资源插件市场条目按本 Release 的附件收录。
+          prerelease: false
+          make_latest: false
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/${{ env.STEVESSR_APK }}
+            artifacts/${{ env.STEVESSR_RESOURCES }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for asset in "$STEVESSR_APK" "$STEVESSR_RESOURCES"; do
+            expected="sha256:$(sha256sum "artifacts/$asset" | cut -d ' ' -f 1)"
+            actual="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$STEVESSR_TAG" |
+              jq -r --arg name "$asset" '.assets[] | select(.name == $name and .state == "uploaded") | .digest // empty')"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "Digest mismatch for $asset: $actual"
+              exit 1
+            fi
+            echo "$asset $actual"
+          done
