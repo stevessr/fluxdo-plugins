@@ -5,9 +5,14 @@ import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Script } from 'node:vm';
+import { crc32 } from 'node:zlib';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const maxBundleBytes = 2 * 1024 * 1024;
+const maxResourceBytes = 96 * 1024 * 1024;
+const maxResourceAssetBytes = 8 * 1024 * 1024;
+const maxResourceAssets = 512;
+const maxResourceJsonBytes = 32 * 1024;
 
 function validateSvg(svg) {
   assert.ok(typeof svg === 'string' && Buffer.byteLength(svg) <= 8192, '图标 SVG 超过 8 KiB 或类型无效');
@@ -70,6 +75,7 @@ export function validateEntry(entry) {
   assert.ok(entry.withdrawnVersions===undefined||(Array.isArray(entry.withdrawnVersions)&&entry.withdrawnVersions.length<=128&&entry.withdrawnVersions.every(v=>typeof v==='string'&&/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/.test(v))));
   assert.ok(entry.reason===undefined||(typeof entry.reason==='string'&&entry.reason.length<=1024));
   assert.ok(Number.isInteger(entry.apiVersion) && entry.apiVersion >= 1);
+  assert.ok(entry.type === undefined || entry.type === 'resources', '目录条目类型无效');
   for (const [key, max] of Object.entries({ name: 100, author: 100, summary: 512 })) {
     assert.ok(typeof entry[key] === 'string' && entry[key].length > 0 && entry[key].length <= max, key);
   }
@@ -107,7 +113,163 @@ export function validateEntry(entry) {
   return entry;
 }
 
+function readStoredZip(bytes) {
+  assert.ok(Buffer.isBuffer(bytes), '资源包须为字节流');
+  const length = bytes.byteLength;
+  assert.ok(length >= 22, '资源包 ZIP 过小');
+  assert.ok(length <= maxResourceBytes, '资源包过大');
+  let eocd = -1;
+  for (let i = length - 22; i >= Math.max(0, length - 22 - 0xffff); i -= 1) {
+    if (bytes.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  assert.ok(eocd >= 0, '资源包缺少 ZIP 结束记录');
+  assert.equal(bytes.readUInt16LE(eocd + 4), 0, 'ZIP 不支持分卷');
+  assert.equal(bytes.readUInt16LE(eocd + 6), 0, 'ZIP 不支持分卷');
+  const entries = bytes.readUInt16LE(eocd + 8);
+  assert.equal(entries, bytes.readUInt16LE(eocd + 10), 'ZIP 条目数不一致');
+  const directorySize = bytes.readUInt32LE(eocd + 12);
+  const directoryOffset = bytes.readUInt32LE(eocd + 16);
+  const commentLength = bytes.readUInt16LE(eocd + 20);
+  assert.ok(entries >= 1 && entries <= maxResourceAssets + 2, '资源包条目数量无效');
+  assert.equal(directoryOffset + directorySize + 22 + commentLength, length, 'ZIP 中央目录越界');
+
+  const files = new Map();
+  let manifestOffset = -1;
+  let assetCount = 0;
+  let position = directoryOffset;
+  for (let index = 0; index < entries; index += 1) {
+    assert.equal(bytes.readUInt32LE(position), 0x02014b50, 'ZIP 中央目录条目无效');
+    const flags = bytes.readUInt16LE(position + 8);
+    const method = bytes.readUInt16LE(position + 10);
+    const crc = bytes.readUInt32LE(position + 16);
+    const compressedSize = bytes.readUInt32LE(position + 20);
+    const size = bytes.readUInt32LE(position + 24);
+    const nameLength = bytes.readUInt16LE(position + 28);
+    const extraLength = bytes.readUInt16LE(position + 30);
+    const entryCommentLength = bytes.readUInt16LE(position + 32);
+    const diskStart = bytes.readUInt16LE(position + 34);
+    const externalAttributes = bytes.readUInt32LE(position + 38);
+    const localOffset = bytes.readUInt32LE(position + 42);
+    assert.ok(position + 46 + nameLength + extraLength + entryCommentLength <= directoryOffset + directorySize, 'ZIP 条目头越界');
+    let name;
+    try {
+      name = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(position + 46, position + 46 + nameLength));
+    } catch {
+      assert.fail('ZIP 条目名称须为 UTF-8');
+    }
+    assert.equal(diskStart, 0, 'ZIP 不支持分卷条目');
+    assert.ok([0, 0x8, 0x800, 0x808].includes(flags), 'ZIP 条目标志无效');
+    assert.equal(method, 0, '资源包条目须为未压缩存储');
+    assert.equal(compressedSize, size, 'ZIP 条目压缩大小不一致');
+    const mode = (externalAttributes >>> 16) & 0xf000;
+    assert.ok(mode === 0 || mode === 0x8000, 'ZIP 条目须为普通文件');
+    assert.equal(externalAttributes & 0x18, 0, 'ZIP 条目属性无效');
+
+    const metadata = name === 'plugin.json' || name === 'publisher.json';
+    if (metadata) {
+      assert.ok(size <= maxResourceJsonBytes, `ZIP 清单超过大小上限：${name}`);
+    } else {
+      assert.ok(name.startsWith('assets/'), `ZIP 条目路径无效：${name}`);
+      assert.ok(resourceAssetPath(name.slice('assets/'.length)), `ZIP 素材路径无效：${name}`);
+      assetCount += 1;
+      assert.ok(assetCount <= maxResourceAssets, '素材数量超过上限');
+      assert.ok(size <= maxResourceAssetBytes, `ZIP 素材超过大小上限：${name}`);
+    }
+    assert.ok(localOffset + 30 <= directoryOffset, `ZIP 条目位置无效：${name}`);
+
+    assert.equal(bytes.readUInt32LE(localOffset), 0x04034b50, `ZIP 条目头无效：${name}`);
+    const localFlags = bytes.readUInt16LE(localOffset + 6);
+    const localMethod = bytes.readUInt16LE(localOffset + 8);
+    const localCrc = bytes.readUInt32LE(localOffset + 14);
+    const localCompressedSize = bytes.readUInt32LE(localOffset + 18);
+    const localSize = bytes.readUInt32LE(localOffset + 22);
+    const localNameLength = bytes.readUInt16LE(localOffset + 26);
+    const localExtraLength = bytes.readUInt16LE(localOffset + 28);
+    let localName;
+    try {
+      localName = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(localOffset + 30, localOffset + 30 + localNameLength));
+    } catch {
+      assert.fail('ZIP 条目名称须为 UTF-8');
+    }
+    assert.equal(localName, name, `ZIP 条目名称不一致：${name}`);
+    assert.equal(localFlags, flags, `ZIP 条目标志不一致：${name}`);
+    assert.equal(localMethod, 0, '资源包条目须为未压缩存储');
+    const hasDescriptor = (flags & 0x8) !== 0;
+    if (!hasDescriptor) {
+      assert.equal(localCrc, crc, `ZIP 条目 CRC 不一致：${name}`);
+      assert.equal(localCompressedSize, compressedSize, `ZIP 条目大小不一致：${name}`);
+      assert.equal(localSize, size, `ZIP 条目大小不一致：${name}`);
+    }
+    const dataOffset = localOffset + 30 + localNameLength + localExtraLength;
+    assert.ok(dataOffset + size <= directoryOffset, `ZIP 条目数据越界：${name}`);
+    const content = bytes.subarray(dataOffset, dataOffset + size);
+    assert.equal(crc32(content), crc, `ZIP 条目 CRC 不匹配：${name}`);
+    assert.ok(!files.has(name), `ZIP 条目重复：${name}`);
+    files.set(name, content);
+    if (name === 'plugin.json') manifestOffset = localOffset;
+    position += 46 + nameLength + extraLength + entryCommentLength;
+  }
+  assert.equal(position, directoryOffset + directorySize, 'ZIP 中央目录长度无效');
+  assert.ok(files.has('plugin.json'), '资源包缺少 plugin.json');
+  assert.ok(assetCount > 0, '资源包缺少素材');
+  return { files, manifestOffset };
+}
+
+function resourceAssetPath(path) {
+  return typeof path === 'string' &&
+    path.length > 0 &&
+    !/[\\:\x00-\x1f\x7f]/.test(path) &&
+    path.split('/').every(part => part !== '' && part !== '.' && part !== '..') &&
+    Buffer.byteLength(path) <= 0xffff - 'assets/'.length;
+}
+
+function validateResourceManifest(manifest, entry) {
+  assert.ok(manifest && typeof manifest === 'object' && !Array.isArray(manifest), '资源清单须为 JSON 对象');
+  const fields = new Set(['id', 'name', 'version', 'author', 'description', 'homepage', 'icon', 'schema', 'apiVersion', 'type', 'requiredFeatures', 'locales']);
+  for (const key of Object.keys(manifest)) assert.ok(fields.has(key), `资源清单不接受字段 ${key}`);
+  assert.equal(manifest.type, 'resources', '资源清单 type 须为 resources');
+  assert.equal(manifest.schema, 12, '资源清单需要 schema 12');
+  assert.equal(manifest.apiVersion, 2, '资源清单需要 API 2');
+  assert.ok(typeof manifest.id === 'string' && manifest.id.length <= 64, '资源清单 ID 无效');
+  assert.match(manifest.id, /^[a-z0-9]+([._-][a-z0-9]+)+$/);
+  assert.equal(manifest.id, entry.id, '资源清单 ID 与条目不一致');
+  assert.ok(typeof manifest.version === 'string', '资源清单版本无效');
+  assert.match(manifest.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+  assert.equal(manifest.version, entry.version, '资源清单版本与条目不一致');
+  assert.equal(entry.apiVersion, manifest.apiVersion, '资源条目 API 版本与清单不一致');
+  assert.equal(entry.type, 'resources', '资源包条目须声明 type=resources');
+  assert.deepEqual(requiredFeatures(manifest.requiredFeatures), ['resourcePlugins'], '资源清单须仅声明 resourcePlugins');
+  assert.deepEqual(requiredFeatures(entry.requiredFeatures), ['resourcePlugins'], '资源条目须仅声明 resourcePlugins');
+  assert.ok(typeof manifest.name === 'string' && manifest.name.length > 0 && manifest.name.length <= 40, '资源清单名称无效');
+  assert.ok(typeof manifest.author === 'string' && manifest.author.length > 0 && manifest.author.length <= 40, '资源清单作者无效');
+  assert.ok(manifest.description === undefined || (typeof manifest.description === 'string' && manifest.description.length <= 200), '资源清单描述无效');
+  assert.ok(manifest.icon === undefined || (typeof manifest.icon === 'string' && manifest.icon.length <= 40), '资源清单图标无效');
+  if (manifest.homepage !== undefined) https(manifest.homepage);
+  if (manifest.locales !== undefined) validateLocales(manifest.locales, { name: 40, description: 200 });
+}
+
+function validateResourcePackage(bytes, entry) {
+  assert.ok(bytes.byteLength <= maxResourceBytes, '资源包过大');
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), entry.sha256, '摘要不匹配');
+  const { files, manifestOffset } = readStoredZip(bytes);
+  assert.equal(manifestOffset, 0, '资源包首条目须为 plugin.json');
+  let manifest;
+  try {
+    manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(files.get('plugin.json')));
+  } catch {
+    assert.fail('plugin.json 须为 UTF-8 JSON');
+  }
+  validateResourceManifest(manifest, entry);
+}
+
 export function validatePackage(bytes, entry) {
+  if (entry.type === 'resources') {
+    validateResourcePackage(bytes, entry);
+    return;
+  }
   assert.ok(bytes.byteLength <= maxBundleBytes, '插件包过大');
   assert.equal(createHash('sha256').update(bytes).digest('hex'), entry.sha256, '摘要不匹配');
   const bundle = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
@@ -268,15 +430,17 @@ async function verifyPackage(entry, {preview = false} = {}) {
   validateRelease(entry,await release.json());
   const response = await fetch(entry.packageUrl, { signal: AbortSignal.timeout(30000) });
   assert.equal(response.status, 200, `${entry.id} 下载失败`);
+  const limit = entry.type === 'resources' ? maxResourceBytes : maxBundleBytes;
   const chunks = [];
   let size = 0;
   for await (const chunk of response.body) {
     size += chunk.byteLength;
-    assert.ok(size <= maxBundleBytes, '插件包过大');
+    assert.ok(size <= limit, '插件包过大');
     chunks.push(chunk);
   }
   const bytes = Buffer.concat(chunks);
   validatePackage(bytes, entry);
+  if (preview && entry.type === 'resources') throw new Error('资源插件不支持刷新预览');
   return preview ? {...entry, ...marketPreview(JSON.parse(bytes))} : entry;
 }
 

@@ -1,0 +1,22 @@
+{
+  "id": "com.github.stevessr.stickers.resources",
+  "name": "StevesSR 贴图素材",
+  "version": "0.1.0",
+  "apiVersion": 2,
+  "type": "resources",
+  "author": "StevesSR",
+  "summary": "StevesSR 表情包生成器使用的角色图片和表情差分。",
+  "description": "包含 StevesSR 原创角色、LLM 角色、Blue Archive、魔女审判与东方Project的基准图和表情差分。安装后由生成器内置服务按角色与表情组合生成贴图，仅作为资源分发，不包含界面或脚本。",
+  "repository": "https://github.com/stevessr/fluxdo-plugins",
+  "packageUrl": "https://github.com/stevessr/fluxdo-plugins/releases/download/stevessr-generator-v0.1.0/stevessr-resources.fluxplugin",
+  "sha256": "c5412c71f44f413d6640bb7638400e59e78ba5f05c3852c90d454f0a21a2198f",
+  "icon": "image",
+  "categories": [
+    "表情包"
+  ],
+  "screenshots": [],
+  "changelog": "0.1.0 首次发布，与生成器 stevessr-generator-v0.1.0 配套。",
+  "requiredFeatures": [
+    "resourcePlugins"
+  ]
+}

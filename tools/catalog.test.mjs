@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
+import { crc32 } from 'node:zlib';
 import {readFileSync} from 'node:fs';
 import { iconsDigest, validateEntry, validatePackage, validateRelease, validateCatalogTransition } from './catalog.mjs';
 
@@ -172,4 +173,106 @@ test('权限预览从实际包推导，篡改摘要或发布者被拒绝，旧�
   const m={permissions:{network:['a.example.org'],identity:true,credentials:{session:{}},payments:['linuxDoCredit'],forum:['profiles','following'],background:true,notifications:true,publicImages:true},tasks:[{id:'sync'}],links:[{host:'a.example.org'}]};
   assert.deepEqual(marketPreview({manifest:m}).permissionsSummary.permissions,
     ['background','foregroundTasks','forumFollowing','forumProfiles','identity','links','network','notifications','payments','publicImages','sandbox','serviceAccount']);
+});
+
+function storedZip(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, value] of entries) {
+    const data = Buffer.isBuffer(value) ? value : Buffer.from(value);
+    const nameBytes = Buffer.from(name, 'utf8');
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x800, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    local.writeUInt16LE(0, 28);
+    locals.push(local, nameBytes, data);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x800, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBytes);
+    offset += local.length + nameBytes.length + data.length;
+  }
+  const localBytes = Buffer.concat(locals);
+  const centralBytes = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBytes.length, 12);
+  eocd.writeUInt32LE(localBytes.length, 16);
+  return Buffer.concat([localBytes, centralBytes, eocd]);
+}
+
+test('资源插件包按存储 ZIP 校验清单和条目', () => {
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const resourceManifest = {
+    id: 'com.example.stickers.resources',
+    type: 'resources',
+    schema: 12,
+    apiVersion: 2,
+    requiredFeatures: ['resourcePlugins'],
+    name: '示例贴图素材',
+    description: '示例资源包。',
+    author: 'example',
+    version: '0.1.0',
+    icon: 'image',
+  };
+  const asset = ['assets/witch_judgment/远野汉娜.webp', Buffer.from([1, 2, 3, 4])];
+  const make = (manifest = resourceManifest, assets = [asset]) => storedZip([
+    ['plugin.json', JSON.stringify(manifest)],
+    ...assets,
+  ]);
+  const resourceBytes = make();
+  const resourceEntry = {
+    ...entry,
+    id: resourceManifest.id,
+    version: resourceManifest.version,
+    apiVersion: 2,
+    type: 'resources',
+    requiredFeatures: ['resourcePlugins'],
+    sha256: hash(resourceBytes),
+  };
+  validateEntry(resourceEntry);
+  validatePackage(resourceBytes, resourceEntry);
+
+  const check = (manifest, assets = [asset]) => {
+    const data = make(manifest, assets);
+    validatePackage(data, {...resourceEntry, sha256: hash(data)});
+  };
+  check();
+  assert.throws(() => check({...resourceManifest, schema: 11}), /schema 12/);
+  assert.throws(() => check({...resourceManifest, apiVersion: 1}), /API 2/);
+  assert.throws(() => check({...resourceManifest, type: 'plugin'}), /type/);
+  assert.throws(() => check({...resourceManifest, id: 'other.plugin'}), /ID/);
+  assert.throws(() => check({...resourceManifest, requiredFeatures: []}), /resourcePlugins/);
+  assert.throws(() => check({...resourceManifest, ui: 'ui.rfwtxt'}), /不接受字段/);
+  assert.throws(() => check(resourceManifest, []), /缺少素材/);
+  assert.throws(() => validateEntry({...resourceEntry, type: 'plugin'}), /类型/);
+  assert.throws(() => validatePackage(resourceBytes, {...resourceEntry, sha256: '0'.repeat(64)}), /摘要/);
+  assert.throws(() => validatePackage(resourceBytes, {...resourceEntry, requiredFeatures: ['forumRead']}), /resourcePlugins/);
 });
