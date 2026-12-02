@@ -1,69 +1,67 @@
-# FluxDO 元宇宙市场
+# FluxDO 元宇宙市场（StevesSR）
 
-这个仓库维护 FluxDO 原生插件市场的目录。插件作者在自己的 GitHub 仓库开发，通过 Releases 分发 `.fluxplugin` 文件，并向本仓库提交收录或版本更新。
+本仓库维护 StevesSR 生成器与它的市场目录，是 [FluxDO](https://github.com/stevessr/fluxdo) 的插件来源之一。FluxDO 默认同时收录官方目录与本仓目录，用户可在「元宇宙 → 市场 → 市场源」停用、移除或添加其他来源。
 
-默认源地址为 `https://raw.githubusercontent.com/Lingyan000/fluxdo-plugins/main/index.json`。在 FluxDO 的「元宇宙 → 市场 → 市场源」中也可以添加采用相同格式的自定义目录。
+索引地址：`https://raw.githubusercontent.com/stevessr/fluxdo-plugins/main/index.json`
+
+## 仓库内容
+
+| 路径 | 作用 |
+| --- | --- |
+| `packages/stevessr_generator` | StevesSR 表情包生成器 Flutter 包、角色素材与打包工具 |
+| `entries/` | 市场条目源文件 |
+| `index.json` | 由条目生成的目录，客户端读取此文件 |
+| `tools/` | 目录生成与校验脚本 |
+
+FluxDO 主仓通过 git 标签依赖 `packages/stevessr_generator`，不再保留该包源码；生成器代码与素材只在本仓维护。
+
+## 生成器与资源包
+
+生成器资源由 `packages/stevessr_generator/resource_plugin`（清单）和 `assets/images/avater`（图片与差分）组成，用包内脚本打包为确定性的存储 ZIP：
+
+```sh
+cd packages/stevessr_generator
+dart pub get
+dart run tool/pack_resources.dart
+sha256sum build/stevessr-resources.fluxplugin
+```
+
+打包器固定条目时间戳，不同时区与机器重建的摘要一致。生成器 APK 与资源包一起发布到专用 Release：
+
+- 标签：`stevessr-generator-v<版本>`
+- 附件：`stevessr-generator-android-arm64-v8a.apk`、`stevessr-resources.fluxplugin`
+
+由「构建并发布 StevesSR 表情包生成器」工作流构建。它先跑包分析与 example 测试，再构建 APK，校验插件清单、ABI 与签名，最后核对资源包摘要与 `entries/` 条目一致才上传。
+
+独立构建与素材维护说明见 [包 README](packages/stevessr_generator/README.md)。
 
 ## 收录流程
 
-1. 在作者仓库发布插件 Release，上传 `.fluxplugin` 附件。
-2. 新建 `entries/<插件ID>.json`，填写介绍、分类、截图、仓库、版本、SDK 版本、下载地址与 SHA-256。
-3. 使用 Node.js 24 运行 `node tools/catalog.mjs` 生成索引。
-4. 提交条目和索引的 Pull Request，校验通过并合并后进入默认市场。
-5. 发布新版时更新对应渠道的版本、下载地址、摘要与更新说明。正式版使用 `entries/<插件ID>.json`，测试版使用 `entries/<插件ID>.preview.json`；更新测试版时保留现有正式版条目。
+条目保存为 `entries/<插件ID>.json`，字段与限制见[市场格式](catalog-format.md)。资源插件条目同时声明 `type: "resources"`，`sha256` 使用完整 `.fluxplugin` ZIP 的摘要。
 
-条目格式见 [市场格式](catalog-format.md)。脚本只校验文件与元数据，插件通过 FluxDO 安装器完成权限和界面协议校验。
-
-## 本地检查
+1. 发布 Release 并上传 `.fluxplugin` 附件。
+2. 新建或更新 `entries/<插件ID>.json`。
+3. 运行 `node tools/catalog.mjs` 生成 `index.json`。
+4. 提交条目与索引。
 
 ```sh
-node --test tools/catalog.test.mjs
+node --test tools/*.test.mjs
 node tools/catalog.mjs --check
 node tools/catalog.mjs --check --verify-packages
 ```
 
-最后一个命令下载公开 Release 附件，核对大小、SHA-256、插件 ID、版本和资源结构。索引中的版本代表本市场收录的版本。
+`--verify-packages` 会下载公开 Release 附件，核对大小、SHA-256、清单、版本与资源结构；条目指向的 Release 需先公开，否则校验会失败。
 
-## 插件开发
+## 脚本插件
 
-在 FluxDO「元宇宙 → 开发中心」中查看交互示例及当前 SDK 参考。插件包使用 UTF-8 JSON，包含 `manifest` 和 `files`。业务逻辑与界面分别放在 JavaScript 和 rfw 文件中。
-
-应用源码及打包工具位于 [FluxDO 仓库](https://github.com/Lingyan000/fluxdo)。
-
-仓库内的 `plugins/quick-notes` 可作为本地数据与原生交互的起点，`plugins/ld-store` 提供商城接入示例。包内清单声明 schema、apiVersion 和必需的宿主能力，缺少能力时应用会要求升级。士多的服务协议由插件处理，公共 Connect、凭证存储和 LDC 收银台由应用提供。
+目录同样接受脚本插件条目（`manifest` + `files` 的 UTF-8 JSON 包）。插件作者的源码可在各自仓库维护，通过 Releases 分发 `.fluxplugin`，再向本仓或官方目录提交收录。包内清单声明 schema、apiVersion 与必需的宿主能力，缺少能力时应用要求升级。发布后更新条目中的版本、摘要、能力要求与更新说明，再重新生成索引。
 
 ```sh
-node tools/package.mjs plugins/quick-notes dist/quick-notes.fluxplugin
+node tools/package.mjs plugins/<目录> dist/<目录>.fluxplugin
 ```
 
-打包会输出 SHA-256，供市场条目使用。插件界面与清单还需通过 FluxDO 安装器校验。
+正式版条目为 `entries/<ID>.json`，测试版为 `entries/<ID>.preview.json`，渠道须与对应 Release 的预发布标记一致。撤回时在条目设置 `withdrawn: true` 并写明 `reason`；已安装的插件不会因此被远程删除。
 
-市场里的插件将离线提取的图标保存在各自的 `icons.json`，与生成的界面一起提交。修改图标或界面后，用支持随包图标的插件 CLI 运行 `node tools/localize.mjs` 和 `node tools/icons.mjs`。使用本地工具仓时，将 `FLUXDO_PLUGIN_TOOLS` 设为已构建的仓库目录。`node tools/icons.mjs --check` 会重新提取并逐项比对。打包器核对输入后才会复用已生成的图标。
+## 签名
 
-## 维护语言资源
-
-士多、动态订阅与随手记的业务源文件位于各插件 `src/`，英文译文在 `locales/en.json`。执行 `npm ci --ignore-scripts`、`npm run localize` 后生成四种语言的文案目录及根目录 JS/RFW，打包只包含清单指向的生成文件。请勿直接编辑生成文件。CI 使用 `node tools/localize.mjs --check` 验证源码、语言资源、清单与产物同步。
-
-中文产品文案在构建时标记，插件显示时依照 `host.environment().locale` 选择简体、台湾繁体、香港繁体或英文。服务返回的标题、用户名、正文和用户输入保持原文；语言变化只重绘已有状态，不重复请求业务接口。清单中的市场名称和导航标签仍由作者提供固定名称。
-
-动态订阅按名单和来源分批读取，每页落盘，并与前台共享请求预算。系统任务受操作系统调度限制；最近记录有容量上限，历史通过服务端游标分页，继续阅读时分段显示。旧名单可在应用的迁移入口复制，再粘贴到插件的批量导入页；插件不直接访问应用旧数据。
-
-士多的补货提醒、评论回复和投票、举报记录、文字补充与证据附件均使用原生组件。私密证据通过受控附件 API 上传、预览；插件不会取得本地文件路径，也不会将服务凭证注入网页。举报处理和订单售后分别使用各自服务流程。已有求购洽谈支持原生消息列表、历史分页、发送、已读与关联订单；发布求购和卖家经营仍由网站提供。
-
-## 作者签名与发布
-
-仓库内插件使用 `publisher-key.json` 对应的作者密钥签名。公开公钥用于核对作者，首次安装或从无签名版本升级仍需用户审阅；签名不能代替市场来源和权限审查。后续相同作者、未扩权的版本可按宿主更新策略自动安装。
-
-在该工作流勾选「仅导出签名包和校验文件」可以下载指定源码提交的签名产物，在宿主验收后再处理发行附件。
-
-手动运行「签署并发布插件」工作流，选择 `plugins` 下的目录、发布渠道和是否保留为草稿（默认）。工作流校验源码与本地化产物后，从仓库 Secret `PLUGIN_SIGNING_KEY` 读取密钥、签名、生成摘要并创建 `<目录>-v<版本>` Release。包内版本遵循 SemVer，标签带 `v`，避免与开发期标签混用；已有标签拒绝覆盖。密钥轮换使用 CLI 的 `--previous-key` 生成连续性证明，不能直接换一把密钥覆盖旧包。
-
-发布后更新 `entries` 中的版本、摘要、能力要求及更新说明，再运行 `node tools/catalog.mjs` 生成索引。目录中的 preview 渠道必须对应 GitHub 的预发布 Release。`public-services.yml` 定时匿名读取士多分类、商品、详情和评论，只记录协议是否仍符合约定；不登录或发送业务写请求。
-
-## 首发与渠道规则
-
-士多、动态订阅和随手记已正式发布 1.0.0，默认市场提供三个稳定渠道条目，无需开启测试版本。工具与脚手架使用[插件开发工具 1.0.0](https://github.com/Lingyan000/fluxdo-plugin-tools/releases/tag/v1.0.0)。插件保留开发期的 ID、作者公钥及数据版本；清单格式和脚本 API 描述协议兼容性，不跟随产品版本归零。
-
-发行顺序为工具包、插件包、市场目录。先验收草稿产物，公开同一批附件并核对摘要，再将正式条目与索引一次性同步到默认目录。同一 ID 的旧开发预览条目已从目录移除，开启测试渠道也会选择正式版 1.0.0。旧 Release 保留原文件与标签，避免破坏缓存、签名与既有下载。
-
-需要包含插件框架正式合入提交 `8bea5cfe` 的配套宿主；应用按清单能力检查兼容性。开发期安装的 2.x 或 1.x 较高版本不会自动降至 1.0.0。已有安装请打开原市场详情的更多菜单，选择「切换到 1.0.0」；版本相同但需要更换为正式包时选择「重新安装此版本」，审阅后「确认替换」。同源、作者连续且数据兼容时保留本地数据、账号凭证、权限选择与启用状态；无签名版首次采用作者签名需要确认。文件来源与市场来源不同，不能用文件导入代替此切换流程。软件版本变化不影响服务端订单，也不会撤销已发生的付款。
+`publisher-key.json` 是上游官方目录的作者公钥，仅用于核对由对应私钥签署的脚本插件。资源包当前不带签名，客户端按市场摘要与包内清单校验。签名不能代替市场来源和权限审查。
